@@ -40,12 +40,22 @@ const VIEWS = {
   physical:  { pos: new THREE.Vector3(55, 60, 105), target: new THREE.Vector3(-20, 0, 0) },
   spacetime: { pos: new THREE.Vector3(30, 20, 190), target: new THREE.Vector3(-40, -45, 0) },
 };
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+let camYaw = 0;                    // heading the camera presets are currently rotated to
 function setView(name) {
-  camera.position.copy(VIEWS[name].pos);
-  controls.target.copy(VIEWS[name].target);
+  camera.position.copy(VIEWS[name].pos).applyAxisAngle(Y_AXIS, camYaw);
+  controls.target.copy(VIEWS[name].target).applyAxisAngle(Y_AXIS, camYaw);
   controls.update();
 }
 setView('physical');
+// the camera turns with the jet's heading so the view stays "behind the wing"
+function followHeading(yaw) {
+  const d = yaw - camYaw;
+  if (Math.abs(d) < 1e-7) return;
+  camera.position.applyAxisAngle(Y_AXIS, d);
+  controls.target.applyAxisAngle(Y_AXIS, d);
+  camYaw = yaw;
+}
 
 scene.add(new THREE.HemisphereLight(0xbfd7ff, 0x1a1410, 1.1));
 const sun = new THREE.DirectionalLight(0xffffff, 2.2);
@@ -120,19 +130,19 @@ scene.add(jet);
 // evaluated per pixel on the horizontal plane through the jet.
 // ---------------------------------------------------------------------------
 const emUniform = Array.from({ length: MAX_EM }, () => new THREE.Vector4());
-// Shared GLSL: all sources lie on the flight axis, so p only depends on
-// q = (x, distance from the axis). Used by both the slice and the 3-D volume bake.
+// Shared GLSL: uEm[i] = (emission point relative to the jet, age). Used by the
+// slice and by both 3-D volume bakes.
 const PRESSURE_GLSL = /* glsl */`
   uniform vec4 uEm[${MAX_EM}];
   uniform int uCount;
   uniform float uC, uW;
-  float pressureAt(vec2 q) {
+  float pressureAt(vec3 q) {
     float p = 0.0;
     for (int i = 0; i < ${MAX_EM}; i++) {
       if (i >= uCount) break;
       vec4 e = uEm[i];
-      float r = length(q - e.xy);
-      float s = (r - uC * e.z) / uW;           // distance from the characteristic surface
+      float r = length(q - e.xyz);
+      float s = (r - uC * e.w) / uW;           // distance from the characteristic surface
       if (abs(s) < 4.0) {
         float pulse = 2.33 * s * exp(-s * s);   // N-wave-like pulse (compression leads)
         p += pulse * 10.0 / (r + 10.0);         // geometric spreading ~ 1/r (regularised)
@@ -157,7 +167,7 @@ const fieldMat = new THREE.ShaderMaterial({
     uniform float uGain, uOpacity, uRmax;
     varying vec2 vP;
     void main() {
-      float p = pressureAt(vP);
+      float p = pressureAt(vec3(vP.x, 0.0, vP.y));
       float v = tanh(p * uGain);
       vec3 hot = vec3(1.0, 0.42, 0.24), cold = vec3(0.30, 0.55, 1.0);
       vec3 col = v > 0.0 ? hot : cold;
@@ -174,29 +184,55 @@ scene.add(field);
 
 // ---------------------------------------------------------------------------
 // 3-D pressure volume.
-// Pass 1 bakes p(x, ρ) (ρ = distance from the flight axis) into a 2-D texture.
-// Pass 2 raymarches a sphere around the jet and samples p(x, |(y, z)|).
+// Straight flight: every source lies on the flight axis, so p only depends on
+// (distance along the axis, distance from it); pass 1 bakes that into a sharp
+// 2-D texture. Curved flight: pass 1 bakes a coarser 3-D grid instead, stored as
+// slices tiled in a 2-D atlas. Pass 2 raymarches a sphere around the jet.
 // ---------------------------------------------------------------------------
 const VOL_R = R_MAX * 1.05;
 const VOL_X0 = -VOL_R, VOL_X1 = VOL_R;
-const bakeRT = new THREE.WebGLRenderTarget(1024, 512, {
+const VN = 128, VTX = 16, VTY = 8;          // 128³ voxels in 16 × 8 tiles
+const rtOpts = {
   type: THREE.HalfFloatType, format: THREE.RGBAFormat,
   minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false,
-});
+};
+const bakeRT = new THREE.WebGLRenderTarget(1024, 512, rtOpts);
+const atlasRT = new THREE.WebGLRenderTarget(VN * VTX, VN * VTY, rtOpts);
+const flightAxis = new THREE.Vector3(1, 0, 0);
+const axisPerp = new THREE.Vector3(0, 0, 1);
+const bakeVS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 const bakeMat = new THREE.ShaderMaterial({
-  uniforms: { ...fieldUniforms(), uX: { value: new THREE.Vector2(VOL_X0, VOL_X1) }, uRho: { value: VOL_R } },
-  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  uniforms: { ...fieldUniforms(), uX: { value: new THREE.Vector2(VOL_X0, VOL_X1) }, uRho: { value: VOL_R },
+    uAxis: { value: flightAxis }, uPerp: { value: axisPerp } },
+  vertexShader: bakeVS,
   fragmentShader: /* glsl */`
     ${PRESSURE_GLSL}
-    uniform vec2 uX; uniform float uRho;
+    uniform vec2 uX; uniform float uRho; uniform vec3 uAxis, uPerp;
     varying vec2 vUv;
     void main() {
-      vec2 q = vec2(mix(uX.x, uX.y, vUv.x), vUv.y * uRho);
+      vec3 q = mix(uX.x, uX.y, vUv.x) * uAxis + vUv.y * uRho * uPerp;
       gl_FragColor = vec4(pressureAt(q), 0.0, 0.0, 1.0);
     }`,
 });
-bakeMat.uniforms.uEm = fieldMat.uniforms.uEm;
-bakeMat.uniforms.uCount = fieldMat.uniforms.uCount;
+const atlasMat = new THREE.ShaderMaterial({
+  uniforms: { ...fieldUniforms(), uR: { value: VOL_R } },
+  vertexShader: bakeVS,
+  fragmentShader: /* glsl */`
+    ${PRESSURE_GLSL}
+    uniform float uR;
+    void main() {
+      vec2 px = floor(gl_FragCoord.xy);
+      vec2 tile = floor(px / ${VN}.0), cell = px - tile * ${VN}.0;
+      vec3 g = vec3(cell, tile.y * ${VTX}.0 + tile.x);
+      vec3 q = ((g + 0.5) / ${VN}.0 * 2.0 - 1.0) * uR;
+      gl_FragColor = vec4(pressureAt(q), 0.0, 0.0, 1.0);
+    }`,
+});
+atlasMat.uniforms.uW.value = 1.6;           // voxels are ~2 units: widen the pulse so it doesn't alias
+for (const m of [bakeMat, atlasMat]) {
+  m.uniforms.uEm = fieldMat.uniforms.uEm;
+  m.uniforms.uCount = fieldMat.uniforms.uCount;
+}
 const bakeScene = new THREE.Scene();
 const bakeQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), bakeMat);
 bakeQuad.frustumCulled = false;
@@ -206,7 +242,8 @@ const bakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 const volumeMat = new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, depthTest: false, side: THREE.BackSide,
   uniforms: {
-    uTex: { value: bakeRT.texture }, uX: { value: new THREE.Vector2(VOL_X0, VOL_X1) },
+    uTex: { value: bakeRT.texture }, uAtlas: { value: atlasRT.texture }, uUseAtlas: { value: false },
+    uX: { value: new THREE.Vector2(VOL_X0, VOL_X1) }, uAxis: { value: flightAxis },
     uR: { value: VOL_R }, uRmax: { value: R_MAX },
     uGain: { value: 1.4 }, uOpacity: { value: 1 }, uDensity: { value: 0.18 },
   },
@@ -218,12 +255,31 @@ const volumeMat = new THREE.ShaderMaterial({
       gl_Position = projectionMatrix * viewMatrix * wp;
     }`,
   fragmentShader: /* glsl */`
-    uniform sampler2D uTex;
+    uniform sampler2D uTex, uAtlas;
+    uniform bool uUseAtlas;
     uniform vec2 uX;
+    uniform vec3 uAxis;
     uniform float uR, uRmax, uGain, uOpacity, uDensity;
     varying vec3 vW;
     const int STEPS = 220;
+    const float N = ${VN}.0;
     float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    vec2 tileUV(float k, vec2 xy) {
+      vec2 tile = vec2(mod(k, ${VTX}.0), floor(k / ${VTX}.0));
+      return (tile * N + xy + 0.5) / vec2(${VN * VTX}.0, ${VN * VTY}.0);
+    }
+    float sampleP(vec3 p) {
+      if (uUseAtlas) {                          // trilinear: bilinear in a slice, lerp between slices
+        vec3 g = clamp((p / uR * 0.5 + 0.5) * N - 0.5, 0.0, N - 1.0);
+        float k = floor(g.z);
+        float a = texture2D(uAtlas, tileUV(k, g.xy)).r;
+        float b = texture2D(uAtlas, tileUV(min(k + 1.0, N - 1.0), g.xy)).r;
+        return mix(a, b, g.z - k);
+      }
+      float s = dot(p, uAxis);
+      vec2 uv = vec2((s - uX.x) / (uX.y - uX.x), length(p - s * uAxis) / uR);
+      return texture2D(uTex, uv).r;
+    }
     void main() {
       vec3 ro = cameraPosition;
       vec3 rd = normalize(vW - ro);
@@ -241,8 +297,7 @@ const volumeMat = new THREE.ShaderMaterial({
         vec3 p = ro + rd * t;
         t += dt;
         float d = length(p);
-        vec2 uv = vec2((p.x - uX.x) / (uX.y - uX.x), length(p.yz) / uR);
-        float v = tanh(texture2D(uTex, uv).r * uGain);
+        float v = tanh(sampleP(p) * uGain);
         float edge = 1.0 - smoothstep(uRmax * 0.85, uRmax * 1.05, d);
         float k = smoothstep(0.1, 0.8, abs(v)) * edge;
         float a = 1.0 - exp(-k * uDensity * dt);
@@ -265,12 +320,12 @@ scene.add(volume);
 // ---------------------------------------------------------------------------
 const groundMat = new THREE.ShaderMaterial({
   transparent: true, depthWrite: false,
-  uniforms: { uOff: { value: 0 }, uOpacity: { value: 1 } },
+  uniforms: { uOff: { value: new THREE.Vector2() }, uOpacity: { value: 1 } },
   vertexShader: `varying vec2 vW; void main(){ vec4 wp = modelMatrix*vec4(position,1.0); vW = wp.xz; gl_Position = projectionMatrix*viewMatrix*wp; }`,
   fragmentShader: `
-    varying vec2 vW; uniform float uOff, uOpacity;
+    varying vec2 vW; uniform vec2 uOff; uniform float uOpacity;
     void main(){
-      vec2 p = vec2(vW.x + uOff, vW.y) / 10.0;
+      vec2 p = (vW + uOff) / 10.0;
       vec2 g = abs(fract(p - 0.5) - 0.5) / fwidth(p);
       float l = 1.0 - min(min(g.x, g.y), 1.0);
       float fade = 1.0 - smoothstep(70.0, 170.0, length(vW));
@@ -279,7 +334,8 @@ const groundMat = new THREE.ShaderMaterial({
 });
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), groundMat);
 ground.rotation.x = -Math.PI / 2;
-ground.position.y = -45;
+const GROUND_Y = -45;                 // world height of the ground; the jet starts at y = 0
+ground.position.y = GROUND_Y;
 scene.add(ground);
 
 // ---------------------------------------------------------------------------
@@ -417,26 +473,89 @@ scene.add(axisLabel);
 // ---------------------------------------------------------------------------
 // Simulation state
 // ---------------------------------------------------------------------------
+// Flight: attitude is yaw ψ (heading), pitch θ, bank φ (Euler order YZX, nose = +x).
+// Banking produces a coordinated turn; the stick returns bank to level when released.
+const PITCH_RATE = 0.7;               // rad/s
+const PITCH_MAX = 1.2;                // ≈ 70°
+const BANK_MAX = 1.2;
+const BANK_RATE = 2.2;
+const TURN_K = 0.25;                  // ψ̇ = −k · tan φ
+const ALT_MIN = GROUND_Y + 6, ALT_MAX = 140;
 const state = {
   t: 0, X: 0, M: 0.6, target: 0.6, lastEmit: 0, k: 0,
+  P: new THREE.Vector3(), yaw: 0, pitch: 0, bank: 0, leveling: false,
   paused: false, timeScale: 1, morph: 0, morphTarget: 0,
   fieldMode: 'slice',
   show: { field: true, shells: true, rays: true, cone: true, ground: true },
 };
-const emissions = [];   // { x: world x of emission, t: emission time, k: index }
+// { x: distance flown (along-track), p: world position, t: emission time, k: index }
+const emissions = [];
+const keys = new Set();
+const vDir = new THREE.Vector3(1, 0, 0);
+function headingDir(out, yaw, pitch) {
+  return out.set(Math.cos(pitch) * Math.cos(yaw), Math.sin(pitch), -Math.cos(pitch) * Math.sin(yaw));
+}
+
+function fly(dt) {
+  const pitchIn = (keys.has('KeyS') ? 1 : 0) - (keys.has('KeyW') ? 1 : 0);   // S pulls the nose up
+  const bankIn = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+  if (pitchIn) state.leveling = false;
+  let pr = pitchIn * PITCH_RATE;
+  if (state.leveling) pr = THREE.MathUtils.clamp(-state.pitch * 2, -PITCH_RATE, PITCH_RATE);
+  // keep clear of the ground and the ceiling
+  const alt = state.P.y;
+  if (alt < ALT_MIN + 12 && state.pitch < 0) pr = Math.max(pr, -state.pitch * (1 - (alt - ALT_MIN) / 12) * 4);
+  if (alt > ALT_MAX - 12 && state.pitch > 0) pr = Math.min(pr, -state.pitch * (1 - (ALT_MAX - alt) / 12) * 4);
+  state.pitch = THREE.MathUtils.clamp(state.pitch + pr * dt, -PITCH_MAX, PITCH_MAX);
+  const bankTarget = bankIn * BANK_MAX;
+  state.bank += THREE.MathUtils.clamp(bankTarget - state.bank, -BANK_RATE * dt, BANK_RATE * dt);
+  state.yaw -= TURN_K * Math.tan(state.bank) * dt;
+}
 
 function step(dt) {
   const dM = THREE.MathUtils.clamp(state.target - state.M, -ACCEL * dt, ACCEL * dt);
   state.M += dM;
+  fly(dt);
   const v = state.M * C;
+  headingDir(vDir, state.yaw, state.pitch);
   state.X += v * dt;
+  state.P.addScaledVector(vDir, v * dt);
+  state.P.y = THREE.MathUtils.clamp(state.P.y, ALT_MIN, ALT_MAX);
   state.t += dt;
   while (state.t - state.lastEmit >= DT_EMIT) {
     state.lastEmit += DT_EMIT;
-    emissions.push({ x: state.X - v * (state.t - state.lastEmit), t: state.lastEmit, k: state.k++ });
+    const back = v * (state.t - state.lastEmit);
+    emissions.push({ x: state.X - back, p: state.P.clone().addScaledVector(vDir, -back), t: state.lastEmit, k: state.k++ });
   }
   while (emissions.length && (state.t - emissions[0].t > T_MAX || emissions.length > MAX_EM)) emissions.shift();
 }
+
+// Point on the flight path `s` units along-track from the jet (s < 0: behind),
+// relative to the jet. Ahead of the jet the path is extrapolated straight.
+const _ap = new THREE.Vector3();
+function pathPoint(s, out = _ap) {
+  if (s >= 0 || !emissions.length) return out.copy(vDir).multiplyScalar(s);
+  const X = state.X;
+  for (let i = emissions.length - 1; i >= 0; i--) {
+    const e = emissions[i];
+    const sx = e.x - X;
+    if (sx <= s) {
+      const nx = i + 1 < emissions.length ? emissions[i + 1] : null;
+      const s1 = nx ? nx.x - X : 0;
+      const f = s1 > sx ? (s - sx) / (s1 - sx) : 0;
+      out.copy(e.p).sub(state.P);
+      if (nx) return out.lerp(_ap2.copy(nx.p).sub(state.P), f);
+      return out.lerp(_ap2.set(0, 0, 0), f);
+    }
+  }
+  // older than the oldest pulse: continue straight back from it
+  const e0 = emissions[0], e1 = emissions[1];
+  out.copy(e0.p).sub(state.P);
+  if (!e1) return out.addScaledVector(vDir, s - (e0.x - X));
+  _ap2.copy(e0.p).sub(e1.p).normalize();
+  return out.addScaledVector(_ap2, (e0.x - X) - s);
+}
+const _ap2 = new THREE.Vector3();
 // warm up so the scene starts populated
 for (let i = 0; i < T_MAX * 60; i++) step(1 / 60);
 
@@ -444,16 +563,37 @@ for (let i = 0; i < T_MAX * 60; i++) step(1 / 60);
 // Per-frame visual update
 // ---------------------------------------------------------------------------
 const tmpColor = new THREE.Color();
+const _rel = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const X_AXIS = new THREE.Vector3(1, 0, 0);
+// emission i relative to the jet, morphed: physical (x, y, z) → spacetime (x, −c·age, z)
+function relPos(e, smooth, out = _rel) {
+  out.copy(e.p).sub(state.P);
+  out.y += (-C * (state.t - e.t) - out.y) * smooth;
+  return out;
+}
 function updateVisuals() {
   const m = state.morph;                 // 0 = physical space, 1 = spacetime
   const smooth = m * m * (3 - 2 * m);
   const n = emissions.length;
 
-  // field uniforms
+  // field uniforms; is the recorded path still a straight line along the current heading?
+  let straight = true;
   for (let i = 0; i < MAX_EM; i++) {
-    if (i < n) { const e = emissions[i]; emUniform[i].set(e.x - state.X, 0, state.t - e.t, 0); }
+    if (i < n) {
+      const e = emissions[i];
+      _rel.copy(e.p).sub(state.P);
+      emUniform[i].set(_rel.x, _rel.y, _rel.z, state.t - e.t);
+      if (straight && _rel.length() < VOL_R + R_MAX) {
+        const along = _rel.dot(vDir);
+        if (_rel.addScaledVector(vDir, -along).lengthSq() > 0.25 * 0.25) straight = false;
+      }
+    }
   }
   fieldMat.uniforms.uCount.value = n;
+  flightAxis.copy(vDir);
+  axisPerp.crossVectors(vDir, Math.abs(vDir.y) < 0.9 ? Y_AXIS : X_AXIS).normalize();
+  volumeMat.uniforms.uUseAtlas.value = !straight;
   // 3-D volume only exists in physical space; in the spacetime view fall back to the slice (the "now" plane)
   const vol = state.fieldMode === 'volume';
   fieldMat.uniforms.uOpacity.value = vol ? smooth : 1;
@@ -461,8 +601,9 @@ function updateVisuals() {
   volumeMat.uniforms.uOpacity.value = 1 - smooth;
   volume.visible = state.show.field && vol && smooth < 0.99;
 
-  groundMat.uniforms.uOff.value = state.X % 10;
+  groundMat.uniforms.uOff.value.set(state.P.x % 10, state.P.z % 10);
   groundMat.uniforms.uOpacity.value = 1 - smooth;
+  ground.position.y = GROUND_Y - state.P.y;
   ground.visible = state.show.ground && smooth < 0.99;
 
   // shells and spacetime cones
@@ -470,14 +611,15 @@ function updateVisuals() {
   for (let i = n - 1; i >= 0 && si < N_SHELL; i--) {
     const e = emissions[i];
     if (e.k % SHELL_EVERY) continue;
-    const age = state.t - e.t, r = C * age, x = e.x - state.X;
+    const age = state.t - e.t, r = C * age;
     if (r < 0.3) continue;
     const fade = Math.pow(1 - age / T_MAX, 0.8);
     const sphere = shells[si], cone = cones[si];
-    sphere.position.set(x, 0, 0); sphere.scale.setScalar(r);
+    const p = _rel.copy(e.p).sub(state.P);
+    sphere.position.copy(p); sphere.scale.setScalar(r);
     sphere.material.uniforms.uOpacity.value = 0.42 * fade * (1 - smooth);
     sphere.visible = state.show.shells && smooth < 0.99;
-    cone.position.set(x, 0, 0); cone.scale.set(r, r, r);   // apex at (x, −c·age): emission event in spacetime
+    cone.position.set(p.x, 0, p.z); cone.scale.set(r, r, r);   // apex at (x, −c·age, z): emission event in spacetime
     cone.material.uniforms.uOpacity.value = 0.5 * fade * smooth;
     cone.visible = state.show.shells && smooth > 0.01;
     si++;
@@ -490,15 +632,18 @@ function updateVisuals() {
     for (let i = n - 1; i >= 0; i--) {
       const e = emissions[i];
       if (e.k % RAY_EVERY) continue;
-      const age = state.t - e.t, r = C * age, x0 = e.x - state.X;
-      const y0 = -r * smooth;                        // in spacetime the ray starts at the emission event
+      const age = state.t - e.t, r = C * age;
+      const o = _rel.copy(e.p).sub(state.P);
+      const x0 = o.x, z0 = o.z;
+      const y0 = o.y * (1 - smooth);                 // tips sit on the "now" plane in spacetime
+      const ys = y0 - r * smooth;                    // in spacetime the ray starts at the emission event
       const fade = Math.pow(1 - age / T_MAX, 0.7);
       for (const d of dirs) {
         const w = d.vertical ? (1 - smooth) * 0.8 : 1;
         if (w <= 0.001) continue;
-        const tx = x0 + r * d.x, ty = r * d.y * (1 - smooth), tz = r * d.z;
-        const sy = d.vertical ? 0 : y0;
-        rayPos.set([x0, sy, 0, tx, ty, tz], vi * 3);
+        const tx = x0 + r * d.x, ty = y0 + r * d.y * (1 - smooth), tz = z0 + r * d.z;
+        const sy = d.vertical ? y0 : ys;
+        rayPos.set([x0, sy, z0, tx, ty, tz], vi * 3);
         tmpColor.setRGB(1.0, 0.78, 0.36).multiplyScalar(0.55 * fade * w);
         rayCol.set([tmpColor.r * 0.4, tmpColor.g * 0.4, tmpColor.b * 0.4, tmpColor.r, tmpColor.g, tmpColor.b], vi * 3);
         vi += 2;
@@ -513,13 +658,14 @@ function updateVisuals() {
 
   // flight path (physical) / worldline of the source (spacetime)
   for (let i = 0; i < n; i++) {
-    const e = emissions[i];
-    pathPos.set([e.x - state.X, -C * (state.t - e.t) * smooth, 0], i * 3);
+    const p = relPos(emissions[i], smooth);
+    pathPos.set([p.x, p.y, p.z], i * 3);
   }
   pathPos.set([0, 0, 0], n * 3);
   pathGeo.setDrawRange(0, n + 1); pathGeo.attributes.position.needsUpdate = true;
 
-  // Mach cone (only meaningful in physical space for M > 1)
+  // Mach cone (only meaningful in physical space for M > 1); steady-state theory
+  // for straight flight, drawn along the current velocity
   const M = state.M;
   const oldestAge = n ? state.t - emissions[0].t : 0;
   const coneOn = state.show.cone && M > 1.005 && smooth < 0.99;
@@ -527,6 +673,8 @@ function updateVisuals() {
   if (coneOn) {
     const L = Math.min(oldestAge * C * (M * M - 1) / M, 2.2 * R_MAX);
     const R = L / Math.sqrt(M * M - 1);            // L · tan μ
+    _q.setFromUnitVectors(X_AXIS, vDir);
+    machCone.quaternion.copy(_q); machEdges.quaternion.copy(_q);
     machCone.scale.set(L, R, R);                     // after rotation: x = axis length
     machMat.uniforms.uOpacity.value = 0.35 * Math.min(1, (M - 1) * 8) * (1 - smooth);
     machEdges.scale.set(L, R, R);
@@ -536,20 +684,23 @@ function updateVisuals() {
   // time labels in spacetime view
   for (const l of timeLabels) {
     const age = l.userData.age;
-    let x = 0;
+    let x = 0, z = 0;
     if (age > 0) {
       const e = emissions.find(e => state.t - e.t <= age + 1e-6);
-      x = e ? e.x - state.X : 0;
+      if (e) { x = e.p.x - state.P.x; z = e.p.z - state.P.z; }
     }
-    l.position.set(x + 3, -C * age * smooth, 0);
+    l.position.set(x + 3, -C * age * smooth, z);
     l.material.opacity = smooth;
     l.visible = smooth > 0.02 && age <= oldestAge + 0.05;
   }
-  axisLabel.position.set(-R_MAX * 0.95, 6, 0);
+  axisLabel.position.set(-R_MAX * 0.95, 6, 0).applyAxisAngle(Y_AXIS, state.yaw);
   axisLabel.material.opacity = smooth;
   axisLabel.visible = smooth > 0.02;
 
-  // jet & flame
+  // jet attitude (in spacetime the worldline is drawn without altitude: keep the jet level)
+  jet.rotation.set(state.bank * (1 - smooth), state.yaw, state.pitch * (1 - smooth), 'YZX');
+
+  // flame
   const fl = jet.userData.flame;
   const thrust = 0.6 + Math.min(state.M, MACH_MAX) * 1.1 + Math.max(0, state.target - state.M) * 3;
   const flick = 1 + 0.08 * Math.sin(performance.now() * 0.05) + 0.05 * Math.sin(performance.now() * 0.13);
@@ -657,7 +808,13 @@ $('btnPause').addEventListener('click', togglePause);
 $('btnMode').addEventListener('click', toggleMode);
 $('btnView').addEventListener('click', () => setView(state.morphTarget ? 'spacetime' : 'physical'));
 
+const FLY_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD']);
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
 addEventListener('keydown', e => {
+  // flight keys work even while a slider or checkbox has focus
+  if (FLY_KEYS.has(e.code)) { keys.add(e.code); e.preventDefault(); return; }
+  if (e.code === 'KeyL') { state.leveling = true; return; }
   if (e.target.tagName === 'INPUT') return;
   if (e.code === 'ArrowUp' || e.code === 'ArrowRight') { setTarget(state.target + 0.05); e.preventDefault(); }
   else if (e.code === 'ArrowDown' || e.code === 'ArrowLeft') { setTarget(state.target - 0.05); e.preventDefault(); }
@@ -1049,19 +1206,22 @@ probeEvents.frustumCulled = false;
 probeMarker.renderOrder = probeLines.renderOrder = probeEvents.renderOrder = 5;
 scene.add(probeMarker, probeLines, probeEvents);
 const tmpMat = new THREE.Matrix4();
+const _hp = new THREE.Vector3();
 function updateProbe3D() {
   const res = xtShown() ? probeResult : null;
   const on = !!res;
   probeMarker.visible = probeLines.visible = probeEvents.visible = on;
   if (!on) return;
   const sm = state.morph * state.morph * (3 - 2 * state.morph);
-  probeMarker.position.set(res.x, -C * res.a * sm, 0);
+  // x–t coordinates are along-track: place them on the flown path (y morphs to −c·age)
+  const at = (s, a, out) => { pathPoint(s, out); out.y += (-C * a - out.y) * sm; return out; };
+  const pp = at(res.x, res.a, probeMarker.position);
   probeRing.visible = sm > 0.5 || res.a < 0.01;
   let i = 0;
   for (const hit of res.hits.slice(0, 4)) {
-    const y = -C * hit.a * sm;
-    probeLinePos.set([hit.x, y, 0, res.x, -C * res.a * sm, 0], i * 6);
-    tmpMat.makeTranslation(hit.x, y, 0);
+    const h = at(hit.x, hit.a, _hp);
+    probeLinePos.set([h.x, h.y, h.z, pp.x, pp.y, pp.z], i * 6);
+    tmpMat.makeTranslation(h.x, h.y, h.z);
     probeEvents.setMatrixAt(i, tmpMat);
     i++;
   }
@@ -1087,9 +1247,12 @@ function frame(now) {
   updateReadout(now);
   drawXT();
   updateProbe3D();
+  followHeading(state.yaw);
   controls.update();
-  if (volume.visible) {                       // bake p(x, ρ) for the volume raymarch
-    renderer.setRenderTarget(bakeRT);
+  if (volume.visible) {                       // bake p for the volume raymarch
+    const atlas = volumeMat.uniforms.uUseAtlas.value;
+    bakeQuad.material = atlas ? atlasMat : bakeMat;
+    renderer.setRenderTarget(atlas ? atlasRT : bakeRT);
     renderer.render(bakeScene, bakeCam);
     renderer.setRenderTarget(null);
   }
